@@ -1,5 +1,9 @@
 # Tether
 
+<p align="center">
+  <img src="assets/hero.png" alt="Tether: AI agent connected to your PC" width="720">
+</p>
+
 **Give any AI agent full control of your PC — one binary, zero dependencies.**
 
 Your AI chat can write code and run commands in its own sandbox. It cannot touch
@@ -26,6 +30,11 @@ interface is a bash prompt.
   database, no venv.
 - **Fast over slow links.** The `/batch` endpoint runs a whole action sequence
   (move → click → screenshot) in one round-trip — critical over a tunnel.
+
+<p align="center">
+  <img src="assets/batch.png" alt="One batched round-trip instead of many" width="720">
+</p>
+
 - **Safe by default.** Listens on `127.0.0.1` only, bearer-token auth with
   constant-time comparison, optional tool allowlist (`--allow screenshot,read_file`).
 - **Zero-context onboarding.** `tether prompt` prints a complete briefing —
