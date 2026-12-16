@@ -1,12 +1,13 @@
 // Shell & process tools: run commands, spawn detached processes, list/kill
 // processes, launch applications and enumerate installed apps.
-// Windows paths go through PowerShell/tasklist/taskkill/cmd/reg;
+// Windows paths go through PowerShell/tasklist/taskkill/reg;
 // Unix paths through bash/ps/kill/sh.
 
 use serde_json::{json, Value};
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use wait_timeout::ChildExt;
 
@@ -145,8 +146,49 @@ fn validate_cwd(dir: &str) -> Result<(), String> {
     }
 }
 
+/// Put the child in its own process group so a timeout kill can take the
+/// whole tree with it (see `kill_process_tree`).
+fn configure_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+}
+
+/// Kill a timed-out child together with its descendants. On Unix the child
+/// was spawned as a process-group leader, so `kill -9 -<pgid>` reaches every
+/// member of the group; on Windows `taskkill /T /F` walks the process tree.
+fn kill_process_tree(child: &mut Child) {
+    let pid = child.id();
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-9", &format!("-{pid}")])
+            .output();
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .output();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Read a pipe to completion, capping retained output at OUTPUT_CAP bytes.
-fn drain_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+/// Returns a channel rather than a JoinHandle: on timeout the caller must not
+/// block on the reader — orphaned grandchildren can hold the pipes open
+/// indefinitely, so the thread is abandoned daemon-style instead.
+fn drain_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> Receiver<(Vec<u8>, bool)> {
+    let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut truncated = false;
@@ -162,12 +204,21 @@ fn drain_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHan
                 truncated = true;
             }
         }
-        (buf, truncated)
-    })
+        let _ = tx.send((buf, truncated));
+    });
+    rx
+}
+
+/// Collect a drained pipe, waiting up to `grace` for the reader thread.
+/// After the process tree is killed the pipes should close quickly; if a
+/// grandchild still holds one open, the partial output is taken and the
+/// thread left to finish on its own (it only writes to a channel).
+fn collect_drained(rx: Receiver<(Vec<u8>, bool)>, grace: Duration) -> (Vec<u8>, bool) {
+    rx.recv_timeout(grace).unwrap_or_default()
 }
 
 fn bytes_to_value(buf: Vec<u8>, truncated: bool) -> Value {
-    let text = String::from_utf8_lossy(&buf);
+    let text = decode_console_output(&buf);
     // Plain string normally; an object with `truncated: true` when the cap
     // hit (IndexMut on a String value would panic, so build the object here).
     if truncated {
@@ -177,16 +228,55 @@ fn bytes_to_value(buf: Vec<u8>, truncated: bool) -> Value {
     }
 }
 
+/// Decode child-process output. Unix tools emit UTF-8; Windows console tools
+/// (tasklist, reg, powershell) emit the OEM code page of the console, so
+/// decoding them as UTF-8 mangles non-ASCII output (e.g. Cyrillic names on a
+/// Russian Windows). Query the active code page and decode accordingly.
+#[cfg(windows)]
+fn decode_console_output(bytes: &[u8]) -> String {
+    // 65001 is the Windows name for UTF-8; everything else is a legacy OEM page.
+    let code_page = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKLM\SYSTEM\CurrentControlSet\Control\Nls\CodePage",
+            "/v",
+            "OEMCP",
+        ])
+        .output()
+        .ok()
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|text| {
+            text.lines()
+                .find_map(|l| l.split_once("REG_SZ"))
+                .map(|(_, v)| v.trim().to_string())
+        })
+        .unwrap_or_else(|| "437".to_string());
+    if code_page == "65001" {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    match encoding_rs::Encoding::for_label(format!("windows-{code_page}").as_bytes()) {
+        Some(enc) => enc.decode(bytes).0.into_owned(),
+        None => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+#[cfg(not(windows))]
+fn decode_console_output(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 // ---------- tools ----------
 
 fn run_shell(args: &Value) -> Result<Value, String> {
-    let command = str_arg(args, "command")
-        .ok_or("missing required argument: command")?;
+    let command = str_arg(args, "command").ok_or("missing required argument: command")?;
     let timeout_sec = u64_arg(args, "timeout_sec").unwrap_or(60).max(1);
     let cwd = str_arg(args, "cwd");
 
     let mut cmd = shell_command(&command, cwd.as_deref())?;
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null());
+    configure_process_group(&mut cmd);
 
     let mut child = cmd
         .spawn()
@@ -200,16 +290,23 @@ fn run_shell(args: &Value) -> Result<Value, String> {
         Ok(Some(status)) => Some(status),
         Ok(None) => {
             timed_out = true;
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_process_tree(&mut child);
             None
         }
         Err(e) => return Err(format!("failed to wait on child: {e}")),
     };
     let duration_ms = start.elapsed().as_millis() as u64;
 
-    let (stdout, stdout_trunc) = stdout_t.join().map_err(|e| format!("stdout reader panicked: {e:?}"))?;
-    let (stderr, stderr_trunc) = stderr_t.join().map_err(|e| format!("stderr reader panicked: {e:?}"))?;
+    // The tree is dead (or the run succeeded and the pipes are closed), so a
+    // short grace is enough; a straggler holding a pipe gets its thread
+    // abandoned rather than blocking this call forever.
+    let grace = if timed_out {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_secs(30)
+    };
+    let (stdout, stdout_trunc) = collect_drained(stdout_t, grace);
+    let (stderr, stderr_trunc) = collect_drained(stderr_t, grace);
 
     let exit_code = match status {
         Some(status) if !timed_out => status.code().map(|c| json!(c)).unwrap_or(Value::Null),
@@ -226,12 +323,13 @@ fn run_shell(args: &Value) -> Result<Value, String> {
 }
 
 fn run_background(args: &Value) -> Result<Value, String> {
-    let command = str_arg(args, "command")
-        .ok_or("missing required argument: command")?;
+    let command = str_arg(args, "command").ok_or("missing required argument: command")?;
     let cwd = str_arg(args, "cwd");
 
     let mut cmd = shell_command(&command, cwd.as_deref())?;
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
 
     #[cfg(windows)]
     {
@@ -294,7 +392,7 @@ fn list_processes(args: &Value) -> Result<Value, String> {
             .args(["/fo", "csv"])
             .output()
             .map_err(|e| format!("failed to run tasklist: {e}"))?;
-        let text = String::from_utf8_lossy(&out.stdout);
+        let text = decode_console_output(&out.stdout);
         for line in text.lines().skip(1) {
             if let Some(p) = parse(line) {
                 processes.push(p);
@@ -347,8 +445,9 @@ fn kill_process(args: &Value) -> Result<Value, String> {
     let pid = u64_arg(args, "pid").ok_or("missing or invalid argument: pid")?;
 
     let output = if cfg!(windows) {
+        // /T takes the whole process tree down, not just the direct child.
         Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/F"])
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
             .output()
     } else {
         Command::new("kill").args(["-9", &pid.to_string()]).output()
@@ -363,31 +462,25 @@ fn kill_process(args: &Value) -> Result<Value, String> {
     }
 }
 
-/// Quote a single argument for a `sh -c` command line.
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
 fn launch_app(args: &Value) -> Result<Value, String> {
     let name = str_arg(args, "name").ok_or("missing required argument: name")?;
     let app_args = str_arg(args, "args");
     let cwd = str_arg(args, "cwd");
 
-    let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.args(["/c", "start", "", &name]);
+    // No shell, no `cmd /c start`: the name is the executable (or a path),
+    // and args go through the argv array — nothing is re-parsed by a shell,
+    // so `name` cannot smuggle commands past the tool allowlist. File
+    // associations (opening a document with its default app) are handled by
+    // handing the path to explorer.exe, which is itself spawned directly.
+    let mut cmd = if cfg!(windows) && looks_like_document_path(&name) {
+        let mut c = Command::new("explorer.exe");
+        c.arg(&name);
+        c
+    } else {
+        let mut c = Command::new(&name);
         if let Some(a) = &app_args {
             c.arg(a);
         }
-        c
-    } else {
-        let mut line = sh_quote(&name);
-        if let Some(a) = &app_args {
-            line.push(' ');
-            line.push_str(&sh_quote(a));
-        }
-        let mut c = Command::new("sh");
-        c.arg("-c").arg(format!("exec {line}"));
         c
     };
     if let Some(dir) = cwd.as_deref() {
@@ -395,10 +488,20 @@ fn launch_app(args: &Value) -> Result<Value, String> {
         cmd.current_dir(dir);
     }
 
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     cmd.spawn()
         .map_err(|e| format!("failed to launch '{name}': {e}"))?;
     Ok(json!({ "launched": true, "name": name }))
+}
+
+/// A document path (has a separator or an extension, and is not an .exe) is
+/// opened through explorer.exe so file associations still work; anything
+/// else is treated as an executable name/path.
+fn looks_like_document_path(name: &str) -> bool {
+    let is_exe = name.to_lowercase().ends_with(".exe");
+    (name.contains('\\') || name.contains('/') || name.contains('.')) && !is_exe
 }
 
 fn list_installed_apps(args: &Value) -> Result<Value, String> {
@@ -416,9 +519,11 @@ fn list_installed_apps(args: &Value) -> Result<Value, String> {
                 .args(["query", key, "/s", "/v", "DisplayName"])
                 .output()
                 .map_err(|e| format!("failed to run reg query: {e}"))?;
-            let text = String::from_utf8_lossy(&out.stdout);
+            let text = decode_console_output(&out.stdout);
             for line in text.lines() {
-                let Some((_, value)) = line.split_once("REG_SZ") else { continue };
+                let Some((_, value)) = line.split_once("REG_SZ") else {
+                    continue;
+                };
                 let name = value.trim();
                 if name.is_empty() {
                     continue;

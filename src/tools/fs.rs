@@ -5,19 +5,25 @@ use crate::tools::{Tool, ToolRegistry};
 use encoding_rs::WINDOWS_1251;
 use serde_json::{json, Value};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_WRITE_CHARS: usize = 2_000_000;
+/// read_file reads at most this many bytes; larger files error out instead of OOM-ing.
+const MAX_READ_BYTES: u64 = 50 * 1024 * 1024;
 /// Files larger than this are skipped by grep_files.
 const GREP_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+/// Approximate cap on the total serialized size of a grep_files response.
+const GREP_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 /// A NUL byte in the first 8 KiB marks a file as binary.
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 
 pub fn register(r: &mut ToolRegistry) {
     r.insert(Tool {
         name: "read_file",
-        description: "Read a text file. UTF-8 is assumed; if the bytes are not valid UTF-8 the file is decoded as cp1251. Returns content, start_line, end_line, total_lines and truncated.",
+        description: "Read a text file. UTF-8 is assumed; if the bytes are not valid UTF-8 the file is decoded as cp1251 (neither -> error). Files over 50 MB are refused. Returns content (original line endings preserved), start_line, end_line, total_lines, truncated and encoding.",
         schema: json!({
             "type": "object",
             "properties": {
@@ -118,30 +124,45 @@ fn get_str(args: &Value, key: &str) -> Result<String, String> {
 }
 
 fn get_str_or(args: &Value, key: &str, default: &str) -> String {
-    args.get(key).and_then(Value::as_str).unwrap_or(default).to_string()
+    args.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or(default)
+        .to_string()
 }
 
 fn get_u64_or(args: &Value, key: &str, default: u64) -> Result<u64, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(default),
-        Some(v) => v.as_u64().ok_or_else(|| format!("argument {key} must be a non-negative integer")),
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| format!("argument {key} must be a non-negative integer")),
     }
 }
 
 fn get_bool_or(args: &Value, key: &str, default: bool) -> Result<bool, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(default),
-        Some(v) => v.as_bool().ok_or_else(|| format!("argument {key} must be a boolean")),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| format!("argument {key} must be a boolean")),
     }
 }
 
 // --- shared helpers --------------------------------------------------------
 
 /// Decode bytes as UTF-8, falling back to cp1251 (lossless in that direction).
-fn decode_text(bytes: &[u8]) -> String {
+/// Returns the text and the encoding used. Errors when the bytes are neither:
+/// silently decoding as mojibake would corrupt every downstream edit.
+fn decode_text(bytes: &[u8]) -> Result<(String, &'static str), String> {
     match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_string(),
-        Err(_) => WINDOWS_1251.decode(bytes).0.into_owned(),
+        Ok(s) => Ok((s.to_string(), "utf-8")),
+        Err(_) => {
+            let (decoded, _, had_errors) = WINDOWS_1251.decode(bytes);
+            if had_errors {
+                return Err("not valid UTF-8 or cp1251".into());
+            }
+            Ok((decoded.into_owned(), "cp1251"))
+        }
     }
 }
 
@@ -163,14 +184,119 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// Format a SystemTime as ISO 8601 UTC ("YYYY-MM-DDTHH:MM:SSZ").
-/// Times before the epoch are clamped to it (fs timestamps that old do not occur in practice).
-fn iso8601(t: SystemTime) -> String {
-    let secs = t.duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+/// Format a SystemTime as ISO 8601 UTC ("YYYY-MM-DDTHH:MM:SSZ"), or None for
+/// times before the epoch: report null rather than a faked 1970 timestamp.
+fn iso8601(t: SystemTime) -> Option<String> {
+    let secs = t.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let (y, m, d) = civil_from_days(days);
-    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, (rem % 3600) / 60, rem % 60)
+    Some(format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    ))
+}
+
+/// Split into lines the way `str::lines` counts them, but keep each line's
+/// trailing `\r` so CRLF content round-trips: re-joining with `\n` restores
+/// the original bytes.
+fn split_lines_keep_cr(text: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    for (i, c) in text.char_indices() {
+        if c == '\n' {
+            lines.push(&text[start..i]);
+            start = i + 1;
+        }
+    }
+    if start < text.len() {
+        lines.push(&text[start..]);
+    }
+    lines
+}
+
+/// Read at most `cap` bytes and error when the file is larger, so a huge file
+/// fails loudly instead of being read whole into memory.
+fn read_capped(p: &Path, cap: u64) -> Result<Vec<u8>, String> {
+    let mut f = fs::File::open(p).map_err(|e| io_err("open", p, e))?;
+    let mut bytes = Vec::new();
+    f.by_ref()
+        .take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| io_err("read", p, e))?;
+    if bytes.len() as u64 > cap {
+        return Err(format!(
+            "{}: file too large (limit {cap} bytes)",
+            p.display()
+        ));
+    }
+    Ok(bytes)
+}
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically replace the file at `p` with `bytes`: write a temp file in the
+/// same directory, fsync it, then rename over the destination. A crash
+/// mid-write leaves the original file intact instead of truncated, and
+/// concurrent writers each land a whole version instead of interleaving.
+fn atomic_write(p: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+
+    let dir = match p.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let tmp = dir.join(format!(
+        ".tether-tmp-{}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed),
+    ));
+    let cleanup = |e: String| -> String {
+        let _ = fs::remove_file(&tmp);
+        e
+    };
+
+    let mut f = fs::File::create(&tmp).map_err(|e| io_err("create temp file", &tmp, e))?;
+    f.write_all(bytes)
+        .map_err(|e| cleanup(io_err("write temp file", &tmp, e)))?;
+    f.sync_all()
+        .map_err(|e| cleanup(io_err("fsync temp file", &tmp, e)))?;
+    drop(f);
+    fs::rename(&tmp, p).map_err(|e| cleanup(io_err("rename temp file", p, e)))?;
+    Ok(())
+}
+
+/// Canonical paths on Windows come back as `\\?\C:\...`; strip that prefix for display.
+fn display_path(p: &Path) -> String {
+    let s = p.as_os_str().to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) => rest.to_string(),
+        None => s.into_owned(),
+    }
+}
+
+/// Validate glob inputs: an absolute pattern would silently replace `root`
+/// via Path::join, so it is rejected; `root` is canonicalized so callers can
+/// re-check every matched path against it (`..` and symlinks can escape).
+fn glob_pattern_under_root(
+    root: &str,
+    pattern: &str,
+    what: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    if Path::new(pattern).is_absolute() {
+        return Err(format!("{what} must be relative to root, got: {pattern}"));
+    }
+    let root_path = PathBuf::from(root);
+    let root_canon = root_path
+        .canonicalize()
+        .map_err(|e| io_err("canonicalize root", &root_path, e))?;
+    Ok((root_path.join(pattern), root_canon))
 }
 
 // --- tools -----------------------------------------------------------------
@@ -186,10 +312,12 @@ fn tool_read_file(args: &Value) -> Result<Value, String> {
         return Err("max_chars must be >= 1".into());
     }
     let p = PathBuf::from(&path);
-    let bytes = fs::read(&p).map_err(|e| io_err("read", &p, e))?;
-    let text = decode_text(&bytes);
+    let bytes = read_capped(&p, MAX_READ_BYTES)?;
+    let (text, encoding) = decode_text(&bytes).map_err(|e| format!("{path}: {e}"))?;
 
-    let lines: Vec<&str> = text.lines().collect();
+    // Keep each line's `\r`: read_file output feeds edit_file's old_string,
+    // which must match the file's original line endings byte-for-byte.
+    let lines = split_lines_keep_cr(&text);
     let total_lines = lines.len() as u64;
     let start_idx = ((start_line - 1) as usize).min(lines.len());
 
@@ -229,6 +357,7 @@ fn tool_read_file(args: &Value) -> Result<Value, String> {
         "end_line": end_line,
         "total_lines": total_lines,
         "truncated": truncated,
+        "encoding": encoding,
     }))
 }
 
@@ -264,7 +393,8 @@ fn tool_write_file(args: &Value) -> Result<Value, String> {
             .map_err(|e| io_err("open for append", &p, e))?;
         f.write_all(&bytes).map_err(|e| io_err("write", &p, e))?;
     } else {
-        fs::write(&p, &bytes).map_err(|e| io_err("write", &p, e))?;
+        // Atomic replace: a crash mid-write must not truncate the file.
+        atomic_write(&p, &bytes)?;
     }
 
     Ok(json!({
@@ -317,7 +447,7 @@ fn tool_edit_file(args: &Value) -> Result<Value, String> {
         updated.into_bytes()
     };
 
-    fs::write(&p, &out_bytes).map_err(|e| io_err("write", &p, e))?;
+    atomic_write(&p, &out_bytes)?;
     Ok(json!({
         "path": path,
         "replaced": 1,
@@ -333,21 +463,31 @@ fn tool_glob_files(args: &Value) -> Result<Value, String> {
         return Err("max_results must be >= 1".into());
     }
 
-    let full = Path::new(&root).join(&pattern);
-    let full_str = full.to_str().ok_or_else(|| "pattern is not valid UTF-8".to_string())?;
+    let (full, root_canon) = glob_pattern_under_root(&root, &pattern, "pattern")?;
+    let full_str = full
+        .to_str()
+        .ok_or_else(|| "pattern is not valid UTF-8".to_string())?;
     let entries = glob::glob(full_str).map_err(|e| format!("invalid glob pattern: {e}"))?;
 
     let mut files = Vec::new();
     let mut truncated = false;
-    for entry in entries {
+    for entry in entries.flatten() {
         // A single unreadable path should not fail the whole listing.
-        if let Ok(p) = entry {
-            if files.len() >= max_results {
-                truncated = true;
-                break;
-            }
-            files.push(p.display().to_string());
+        let p = entry;
+        // `..` in the pattern or a symlink can point outside root:
+        // canonicalize and keep only paths that stay under it.
+        let canon = match p.canonicalize() {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        if !canon.starts_with(&root_canon) {
+            continue;
         }
+        if files.len() >= max_results {
+            truncated = true;
+            break;
+        }
+        files.push(display_path(&canon));
     }
 
     Ok(json!({
@@ -371,17 +511,24 @@ fn tool_grep_files(args: &Value) -> Result<Value, String> {
         return Err("max_results must be >= 1".into());
     }
 
-    let source = if regex_mode { pattern.clone() } else { regex::escape(&pattern) };
+    let source = if regex_mode {
+        pattern.clone()
+    } else {
+        regex::escape(&pattern)
+    };
     let re = regex::RegexBuilder::new(&source)
         .case_insensitive(ignore_case)
         .build()
         .map_err(|e| format!("invalid regex: {e}"))?;
 
-    let full = Path::new(&root).join(&file_glob);
-    let full_str = full.to_str().ok_or_else(|| "file_glob is not valid UTF-8".to_string())?;
+    let (full, root_canon) = glob_pattern_under_root(&root, &file_glob, "file_glob")?;
+    let full_str = full
+        .to_str()
+        .ok_or_else(|| "file_glob is not valid UTF-8".to_string())?;
     let entries = glob::glob(full_str).map_err(|e| format!("invalid file_glob: {e}"))?;
 
     let mut matches = Vec::new();
+    let mut out_bytes = 0usize;
     let mut files_searched = 0u64;
     let mut files_skipped = 0u64;
     let mut truncated = false;
@@ -390,33 +537,50 @@ fn tool_grep_files(args: &Value) -> Result<Value, String> {
             Ok(p) => p,
             Err(_) => continue, // unreadable path, not a search failure
         };
+        // Keep only paths that stay under the canonical root (`..` and
+        // symlinks in the glob must not reach outside it).
+        let p = match p.canonicalize() {
+            Ok(c) if c.starts_with(&root_canon) => c,
+            _ => continue,
+        };
         if !p.is_file() {
             continue;
         }
-        let meta = match fs::metadata(&p) {
-            Ok(m) => m,
+        // Stream with a hard byte cap instead of trusting metadata: the file
+        // can grow between listing and reading (metadata->read TOCTOU).
+        let mut file = match fs::File::open(&p) {
+            Ok(f) => f,
             Err(_) => {
                 files_skipped += 1;
                 continue;
             }
         };
-        if meta.len() > GREP_MAX_FILE_BYTES {
+        let mut bytes = Vec::new();
+        if file
+            .by_ref()
+            .take(GREP_MAX_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
             files_skipped += 1;
             continue;
         }
-        let bytes = match fs::read(&p) {
-            Ok(b) => b,
-            Err(_) => {
-                files_skipped += 1;
-                continue;
-            }
-        };
+        if bytes.len() as u64 > GREP_MAX_FILE_BYTES {
+            files_skipped += 1;
+            continue;
+        }
         let sniff = BINARY_SNIFF_BYTES.min(bytes.len());
         if bytes[..sniff].contains(&0) {
             files_skipped += 1;
             continue;
         }
-        let text = decode_text(&bytes);
+        let (text, _) = match decode_text(&bytes) {
+            Ok(t) => t,
+            Err(_) => {
+                files_skipped += 1;
+                continue;
+            }
+        };
         files_searched += 1;
 
         let lines: Vec<&str> = text.lines().collect();
@@ -424,18 +588,28 @@ fn tool_grep_files(args: &Value) -> Result<Value, String> {
             if !re.is_match(line) {
                 continue;
             }
-            if matches.len() >= max_results {
-                truncated = true;
-                break 'outer;
-            }
             let ctx_start = i.saturating_sub(context_lines);
             let ctx_end = (i + context_lines).min(lines.len() - 1);
             let context: Vec<Value> = (ctx_start..=ctx_end)
                 .filter(|&j| j != i)
                 .map(|j| json!({ "line_number": j as u64 + 1, "line": lines[j] }))
                 .collect();
+            // Cap the total response size: context_lines x max_results can
+            // otherwise produce a giant JSON payload.
+            let match_bytes = p.display().to_string().len()
+                + line.len()
+                + 128 * (context.len() + 1)
+                + context
+                    .iter()
+                    .map(|c| c["line"].as_str().map_or(0, str::len))
+                    .sum::<usize>();
+            if matches.len() >= max_results || out_bytes + match_bytes > GREP_MAX_OUTPUT_BYTES {
+                truncated = true;
+                break 'outer;
+            }
+            out_bytes += match_bytes;
             matches.push(json!({
-                "file": p.display().to_string(),
+                "file": display_path(&p),
                 "line_number": i as u64 + 1,
                 "line": line,
                 "context": context,
@@ -471,12 +645,16 @@ fn tool_list_dir(args: &Value) -> Result<Value, String> {
         let name = entry.file_name().to_string_lossy().into_owned();
         // Metadata can fail on broken links/junctions: report the entry with nulls.
         let (size, is_dir, modified) = match entry.metadata() {
-            Ok(md) => (Some(md.len()), md.is_dir(), md.modified().ok().map(iso8601)),
+            Ok(md) => (
+                Some(md.len()),
+                md.is_dir(),
+                md.modified().ok().and_then(iso8601),
+            ),
             Err(_) => (None, entry.path().is_dir(), None),
         };
         entries.push((name, size, is_dir, modified));
     }
-    entries.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    entries.sort_by_key(|a| a.0.to_lowercase());
 
     let items: Vec<Value> = entries
         .into_iter()
@@ -501,7 +679,8 @@ mod tests {
 
     impl TempDir {
         fn new(tag: &str) -> Self {
-            let p = std::env::temp_dir().join(format!("tether-fs-test-{}-{}", tag, std::process::id()));
+            let p =
+                std::env::temp_dir().join(format!("tether-fs-test-{}-{}", tag, std::process::id()));
             let _ = fs::remove_dir_all(&p);
             fs::create_dir_all(&p).unwrap();
             TempDir(p)
@@ -522,7 +701,8 @@ mod tests {
     fn write_then_read_roundtrip() {
         let td = TempDir::new("rw");
         let path = td.path("nested/dir/file.txt");
-        let out = tool_write_file(&json!({ "path": path, "content": "alpha\nbeta\ngamma" })).unwrap();
+        let out =
+            tool_write_file(&json!({ "path": path, "content": "alpha\nbeta\ngamma" })).unwrap();
         assert_eq!(out["bytes_written"], 16);
 
         let out = tool_read_file(&json!({ "path": path })).unwrap();
@@ -547,7 +727,8 @@ mod tests {
         assert_eq!(out["truncated"], false);
 
         // max_chars cuts mid-window -> truncated=true
-        let out = tool_read_file(&json!({ "path": path, "start_line": 1, "max_chars": 5 })).unwrap();
+        let out =
+            tool_read_file(&json!({ "path": path, "start_line": 1, "max_chars": 5 })).unwrap();
         assert_eq!(out["content"], "l1\nl2");
         assert_eq!(out["end_line"], 2);
         assert_eq!(out["truncated"], true);
@@ -566,7 +747,7 @@ mod tests {
         fs::write(&path, b"\xcf\xf0\xe8\xe2\xe5\xf2\r\n\xec\xe8\xf0").unwrap();
 
         let out = tool_read_file(&json!({ "path": path })).unwrap();
-        assert_eq!(out["content"], "Привет\nмир");
+        assert_eq!(out["content"], "Привет\r\nмир");
         assert_eq!(out["total_lines"], 2);
     }
 
@@ -590,10 +771,12 @@ mod tests {
         fs::write(&path, "aaa bbb aaa").unwrap();
 
         // two occurrences -> Err mentioning the count
-        let err = tool_edit_file(&json!({ "path": path, "old_string": "aaa", "new_string": "z" })).unwrap_err();
+        let err = tool_edit_file(&json!({ "path": path, "old_string": "aaa", "new_string": "z" }))
+            .unwrap_err();
         assert!(err.contains("2 occurrence"), "got: {err}");
         // zero occurrences -> Err mentioning the count
-        let err = tool_edit_file(&json!({ "path": path, "old_string": "zzz", "new_string": "z" })).unwrap_err();
+        let err = tool_edit_file(&json!({ "path": path, "old_string": "zzz", "new_string": "z" }))
+            .unwrap_err();
         assert!(err.contains("0 occurrence"), "got: {err}");
 
         // unique occurrence -> replaced
@@ -608,7 +791,8 @@ mod tests {
         // "Привет мир" in cp1251
         fs::write(&path, b"\xcf\xf0\xe8\xe2\xe5\xf2 \xec\xe8\xf0").unwrap();
 
-        tool_edit_file(&json!({ "path": path, "old_string": "мир", "new_string": "друг" })).unwrap();
+        tool_edit_file(&json!({ "path": path, "old_string": "мир", "new_string": "друг" }))
+            .unwrap();
         let bytes = fs::read(&path).unwrap();
         // "Привет друг" in cp1251
         assert_eq!(bytes, b"\xcf\xf0\xe8\xe2\xe5\xf2 \xe4\xf0\xf3\xe3");
@@ -622,11 +806,16 @@ mod tests {
         fs::write(td.0.join("sub/b.rs"), "").unwrap();
         fs::write(td.0.join("sub/c.txt"), "").unwrap();
 
-        let out = tool_glob_files(&json!({ "pattern": "**/*.rs", "root": td.0.display().to_string() })).unwrap();
+        let out =
+            tool_glob_files(&json!({ "pattern": "**/*.rs", "root": td.0.display().to_string() }))
+                .unwrap();
         assert_eq!(out["count"], 2);
         assert_eq!(out["truncated"], false);
 
-        let out = tool_glob_files(&json!({ "pattern": "**/*.rs", "root": td.0.display().to_string(), "max_results": 1 })).unwrap();
+        let out = tool_glob_files(
+            &json!({ "pattern": "**/*.rs", "root": td.0.display().to_string(), "max_results": 1 }),
+        )
+        .unwrap();
         assert_eq!(out["count"], 1);
         assert_eq!(out["truncated"], true);
     }
@@ -698,8 +887,66 @@ mod tests {
         // guard against accidentally importing the wrong Write trait
         let td = TempDir::new("wo");
         let path = td.path("new/deep/file.txt");
-        let out = tool_write_file(&json!({ "path": path, "content": "data", "append": true })).unwrap();
+        let out =
+            tool_write_file(&json!({ "path": path, "content": "data", "append": true })).unwrap();
         assert_eq!(out["append"], true);
         assert_eq!(fs::read_to_string(&path).unwrap(), "data");
+    }
+
+    #[test]
+    fn crlf_preserved_in_read_and_edit() {
+        let td = TempDir::new("crlf");
+        let path = td.path("crlf.txt");
+        fs::write(&path, "alpha\r\nbeta\r\ngamma\r\n").unwrap();
+
+        // read_file keeps the file's original CRLF separators...
+        let out = tool_read_file(&json!({ "path": path })).unwrap();
+        assert_eq!(out["content"], "alpha\r\nbeta\r\ngamma\r");
+        assert_eq!(out["total_lines"], 3);
+
+        // ...so an old_string copied from it matches, and the endings survive.
+        tool_edit_file(
+            &json!({ "path": path, "old_string": "beta\r\ngamma", "new_string": "BETA\r\nGAMMA" }),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "alpha\r\nBETA\r\nGAMMA\r\n"
+        );
+    }
+
+    #[test]
+    fn read_file_rejects_oversized() {
+        let td = TempDir::new("big");
+        let path = td.path("big.bin");
+        fs::write(&path, vec![0u8; MAX_READ_BYTES as usize + 1]).unwrap();
+        let err = tool_read_file(&json!({ "path": path })).unwrap_err();
+        assert!(err.contains("file too large"), "got: {err}");
+    }
+
+    #[test]
+    fn glob_cannot_escape_root() {
+        let td = TempDir::new("esc");
+        let outside =
+            std::env::temp_dir().join(format!("tether-fs-escape-{}.txt", std::process::id()));
+        fs::write(&outside, "").unwrap();
+
+        // Absolute patterns are rejected outright...
+        let err = tool_glob_files(&json!({ "pattern": outside.display().to_string(), "root": td.0.display().to_string() })).unwrap_err();
+        assert!(err.contains("relative"), "got: {err}");
+
+        // ...and `..` that escapes the root matches nothing outside it.
+        let out =
+            tool_glob_files(&json!({ "pattern": "../*.txt", "root": td.0.display().to_string() }))
+                .unwrap();
+        let files = out["files"].as_array().unwrap();
+        assert!(
+            files
+                .iter()
+                .all(|f| !f.as_str().unwrap().contains("tether-fs-escape")),
+            "escaped: {files:?}"
+        );
+
+        let _ = fs::remove_file(&outside);
     }
 }

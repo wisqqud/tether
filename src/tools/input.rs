@@ -173,6 +173,10 @@ enum MouseButton {
     Middle,
 }
 
+// On non-Windows the stub backend never reads the payload fields of the
+// F/Char variants; silence dead_code there without hiding real problems on
+// Windows, where key_of reads them.
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Copy)]
 enum KeyName {
     Enter,
@@ -280,15 +284,15 @@ fn arg_str(o: &Args, key: &str, default: &str) -> Result<String, String> {
 fn arg_str_list(o: &Args, key: &str) -> Result<Vec<String>, String> {
     match get(o, key) {
         Some(v) => {
-            let items = v.as_array().ok_or_else(|| {
-                format!("argument '{key}' must be an array of strings, got {v}")
-            })?;
+            let items = v
+                .as_array()
+                .ok_or_else(|| format!("argument '{key}' must be an array of strings, got {v}"))?;
             items
                 .iter()
                 .map(|item| {
-                    item.as_str()
-                        .map(str::to_owned)
-                        .ok_or_else(|| format!("argument '{key}' must contain only strings, got {item}"))
+                    item.as_str().map(str::to_owned).ok_or_else(|| {
+                        format!("argument '{key}' must contain only strings, got {item}")
+                    })
                 })
                 .collect()
         }
@@ -347,7 +351,9 @@ fn parse_key(s: &str) -> Result<KeyName, String> {
 }
 
 fn parse_modifier(s: &str) -> Result<Modifier, String> {
-    match s {
+    // Case-insensitive, like parse_key, so ["Ctrl", "s"] works too.
+    let lower = s.to_ascii_lowercase();
+    match lower.as_str() {
         "ctrl" | "control" => Ok(Modifier::Ctrl),
         "shift" => Ok(Modifier::Shift),
         "alt" | "option" | "opt" => Ok(Modifier::Alt),
@@ -366,12 +372,16 @@ fn is_modifier(s: &str) -> bool {
 // Shared orchestration
 // ---------------------------------------------------------------------------
 
+/// Fixed time step between points of an animated path. A fixed step (instead
+/// of clamping the point count) keeps long drags smooth: a 30 s drag gets
+/// 3000 points at 10 ms rather than a clamped, jerky ~13 points/s.
+const PATH_STEP: std::time::Duration = std::time::Duration::from_millis(10);
+
 /// Interpolated cursor path from `from` to `to`, eased with smoothstep so the
 /// motion starts and stops gently.
 fn lerp_path(from: (i32, i32), to: (i32, i32), duration: f64) -> Vec<(i32, i32)> {
-    // ~100 points per second of animation, clamped to keep short moves and
-    // long drags both responsive.
-    let steps = ((duration * 100.0).round() as usize).clamp(2, 400);
+    // One point per PATH_STEP; the upper cap only guards pathological inputs.
+    let steps = ((duration / PATH_STEP.as_secs_f64()).round() as usize).clamp(2, 5_000);
     let dx = (to.0 - from.0) as f64;
     let dy = (to.1 - from.1) as f64;
     let mut points = Vec::with_capacity(steps);
@@ -449,6 +459,8 @@ fn tool_mouse_drag(args: &Value) -> Result<Value, String> {
     }
     let path = lerp_path((from_x, from_y), (to_x, to_y), duration);
     let step = path_step(duration, path.len());
+    // Press at the start point, not wherever the cursor happens to be.
+    platform::move_to(from_x, from_y)?;
     platform::button_down(button)?;
     let move_res = platform::move_path(&path, step);
     // Always release, even when the move failed, so we never leave the
@@ -495,10 +507,8 @@ fn tool_type_text(args: &Value) -> Result<Value, String> {
             // Standard estimate: one "word" is 5 keystrokes.
             let per_char = 60.0 / (wpm as f64 * 5.0);
             let delay = std::time::Duration::from_secs_f64(per_char);
-            for c in text.chars() {
-                platform::send_text(&c.to_string())?;
-                std::thread::sleep(delay);
-            }
+            // One backend instance for the whole call, not one per character.
+            platform::send_text_paced(&text, delay)?;
         }
     }
     Ok(json!({ "chars": text.chars().count(), "wpm": wpm }))
@@ -542,10 +552,19 @@ fn tool_hotkey(args: &Value) -> Result<Value, String> {
 fn tool_paste_text(args: &Value) -> Result<Value, String> {
     let o = obj(args)?;
     let text = req_str(o, "text")?;
+    // arboard's set_text is synchronous: once it returns, the OS clipboard
+    // already holds the new text, so no settle delay is needed before Ctrl+V.
+    // Save the user's clipboard so it can be restored after the paste.
+    let previous = platform::clip_read().ok();
     platform::clip_write(&text)?;
-    // Give the target app a beat to pick up the clipboard change.
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    platform::combo(&[Modifier::Ctrl], KeyName::Char('v'))?;
+    let paste_res = platform::paste_combo();
+    // Restore the user's clipboard even when the paste failed.
+    let restore_res = match &previous {
+        Some(prev) => platform::clip_write(prev),
+        None => Ok(()),
+    };
+    paste_res?;
+    restore_res?;
     Ok(json!({ "chars": text.chars().count() }))
 }
 
@@ -705,6 +724,20 @@ mod platform {
         e.text(s).map_err(|e| format!("typing failed: {e}"))
     }
 
+    /// Type `s` one character at a time with `delay` between characters,
+    /// using a single Enigo instance for the whole call.
+    pub(super) fn send_text_paced(s: &str, delay: Duration) -> Result<(), String> {
+        let mut e = enigo()?;
+        for (i, c) in s.chars().enumerate() {
+            if i > 0 {
+                thread::sleep(delay);
+            }
+            e.text(&c.to_string())
+                .map_err(|e| format!("typing failed: {e}"))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn tap_key(k: KeyName, presses: u32) -> Result<(), String> {
         let mut e = enigo()?;
         let key = key_of(k);
@@ -718,14 +751,7 @@ mod platform {
         Ok(())
     }
 
-    pub(super) fn combo(mods: &[Modifier], key: KeyName) -> Result<(), String> {
-        let mut e = enigo()?;
-        for m in mods {
-            e.key(modifier_of(*m), Direction::Press)
-                .map_err(|e| format!("modifier press failed: {e}"))?;
-        }
-        e.key(key_of(key), Direction::Click)
-            .map_err(|e| format!("key press failed: {e}"))?;
+    fn release_modifiers(e: &mut Enigo, mods: &[Modifier]) -> Result<(), String> {
         for m in mods.iter().rev() {
             e.key(modifier_of(*m), Direction::Release)
                 .map_err(|e| format!("modifier release failed: {e}"))?;
@@ -733,16 +759,52 @@ mod platform {
         Ok(())
     }
 
+    pub(super) fn combo(mods: &[Modifier], key: KeyName) -> Result<(), String> {
+        let mut e = enigo()?;
+        for m in mods {
+            e.key(modifier_of(*m), Direction::Press)
+                .map_err(|e| format!("modifier press failed: {e}"))?;
+        }
+        // Release the modifiers on every path: if the key press fails, we
+        // must not leave Ctrl/Alt/Win stuck down at the OS level.
+        let key_res = e
+            .key(key_of(key), Direction::Click)
+            .map_err(|e| format!("key press failed: {e}"));
+        let release_res = release_modifiers(&mut e, mods);
+        key_res?;
+        release_res?;
+        Ok(())
+    }
+
+    /// Ctrl+V as a real virtual-key combo. `Key::Unicode('v')` is delivered
+    /// via KEYEVENTF_UNICODE (VK_PACKET) on Windows, which many applications
+    /// do not recognize as a hotkey when combined with a modifier;
+    /// `Key::Other` maps to a Virtual_Key instead (VK_V = 0x56).
+    pub(super) fn paste_combo() -> Result<(), String> {
+        let mut e = enigo()?;
+        e.key(Key::Control, Direction::Press)
+            .map_err(|e| format!("modifier press failed: {e}"))?;
+        let key_res = e
+            .key(Key::Other(0x56), Direction::Click)
+            .map_err(|e| format!("key press failed: {e}"));
+        let release_res = e
+            .key(Key::Control, Direction::Release)
+            .map_err(|e| format!("modifier release failed: {e}"));
+        key_res?;
+        release_res?;
+        Ok(())
+    }
+
     pub(super) fn clip_read() -> Result<String, String> {
-        let mut cb = arboard::Clipboard::new()
-            .map_err(|e| format!("clipboard unavailable: {e}"))?;
+        let mut cb =
+            arboard::Clipboard::new().map_err(|e| format!("clipboard unavailable: {e}"))?;
         cb.get_text()
             .map_err(|e| format!("failed to read clipboard: {e}"))
     }
 
     pub(super) fn clip_write(s: &str) -> Result<(), String> {
-        let mut cb = arboard::Clipboard::new()
-            .map_err(|e| format!("clipboard unavailable: {e}"))?;
+        let mut cb =
+            arboard::Clipboard::new().map_err(|e| format!("clipboard unavailable: {e}"))?;
         cb.set_text(s.to_owned())
             .map_err(|e| format!("failed to write clipboard: {e}"))
     }
@@ -789,11 +851,19 @@ mod platform {
         Err(ERR.into())
     }
 
+    pub(super) fn send_text_paced(s: &str, delay: Duration) -> Result<(), String> {
+        Err(ERR.into())
+    }
+
     pub(super) fn tap_key(k: KeyName, presses: u32) -> Result<(), String> {
         Err(ERR.into())
     }
 
     pub(super) fn combo(mods: &[Modifier], key: KeyName) -> Result<(), String> {
+        Err(ERR.into())
+    }
+
+    pub(super) fn paste_combo() -> Result<(), String> {
         Err(ERR.into())
     }
 

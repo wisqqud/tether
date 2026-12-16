@@ -2,9 +2,9 @@
 // Platform-specific implementations live in tools/{input,screen,fs,shell,sys}.rs
 // and register themselves into a ToolRegistry at startup.
 
+pub mod fs;
 pub mod input;
 pub mod screen;
-pub mod fs;
 pub mod shell;
 pub mod sys;
 
@@ -27,7 +27,9 @@ pub struct ToolRegistry {
 
 impl ToolRegistry {
     pub fn new() -> Self {
-        let mut r = Self { tools: BTreeMap::new() };
+        let mut r = Self {
+            tools: BTreeMap::new(),
+        };
         crate::tools::input::register(&mut r);
         crate::tools::screen::register(&mut r);
         crate::tools::fs::register(&mut r);
@@ -48,7 +50,7 @@ impl ToolRegistry {
         let list: Vec<Value> = self
             .tools
             .values()
-            .filter(|t| allow.map_or(true, |a| a.iter().any(|n| n == t.name)))
+            .filter(|t| allow.is_none_or(|a| a.iter().any(|n| n == t.name)))
             .map(|t| {
                 json!({
                     "name": t.name,

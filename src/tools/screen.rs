@@ -6,6 +6,9 @@ use serde_json::{json, Value};
 use crate::tools::{Tool, ToolRegistry};
 
 pub fn register(r: &mut ToolRegistry) {
+    // Must run before any window-geometry call; see the doc comment in win.
+    #[cfg(windows)]
+    win::ensure_per_monitor_dpi_awareness();
     r.insert(Tool {
         name: "screenshot",
         description: "Capture the screen as JPEG; returns {mime, data(base64), width, height}",
@@ -94,7 +97,9 @@ pub fn register(r: &mut ToolRegistry) {
 }
 
 // ---------- argument parsing (shared, testable) ----------
-
+// Call sites live in cfg(windows) code; on other targets these are
+// exercised only by the unit tests.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn opt_str(args: &Value, key: &str, default: &str) -> Result<String, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(default.to_owned()),
@@ -105,6 +110,7 @@ fn opt_str(args: &Value, key: &str, default: &str) -> Result<String, String> {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn require_str(args: &Value, key: &str) -> Result<String, String> {
     args.get(key)
         .and_then(Value::as_str)
@@ -112,6 +118,7 @@ fn require_str(args: &Value, key: &str) -> Result<String, String> {
         .ok_or_else(|| format!("missing or non-string argument: {key}"))
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn opt_u32(args: &Value, key: &str, default: u32) -> Result<u32, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(default),
@@ -123,6 +130,7 @@ fn opt_u32(args: &Value, key: &str, default: u32) -> Result<u32, String> {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn opt_i32(args: &Value, key: &str) -> Result<Option<i32>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -134,6 +142,7 @@ fn opt_i32(args: &Value, key: &str) -> Result<Option<i32>, String> {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn require_i32(args: &Value, key: &str) -> Result<i32, String> {
     opt_i32(args, key)?.ok_or_else(|| format!("missing or non-integer argument: {key}"))
 }
@@ -145,13 +154,13 @@ fn run_screenshot(args: &Value) -> Result<Value, String> {
     let max_width = opt_u32(args, "max_width", 1600)?.max(1);
     let quality = opt_u32(args, "quality", 80)?.clamp(1, 100);
     let monitor = opt_u32(args, "monitor", 0)?;
-    let (w, h, bgra) = win::capture_display(monitor as usize)?;
-    let jpeg = win::encode_jpeg(w, h, &bgra, max_width, quality as u8)?;
+    let (w, h, rgba) = win::capture_display(monitor as usize)?;
+    let (jpeg, out_w, out_h) = encode_jpeg(rgba, w, h, max_width, quality as u8)?;
     Ok(json!({
         "mime": "image/jpeg",
         "data": b64(&jpeg),
-        "width": w,
-        "height": h,
+        "width": out_w,
+        "height": out_h,
         "monitor": monitor
     }))
 }
@@ -167,9 +176,9 @@ fn run_screenshot_window(args: &Value) -> Result<Value, String> {
     let max_width = opt_u32(args, "max_width", 1600)?.max(1);
     let quality = opt_u32(args, "quality", 80)?.clamp(1, 100);
     let hwnd = win::find_window(&title)?;
-    let (w, h, bgra) = win::capture_window(hwnd)?;
-    let jpeg = win::encode_jpeg(w, h, &bgra, max_width, quality as u8)?;
-    Ok(json!({ "mime": "image/jpeg", "data": b64(&jpeg), "width": w, "height": h }))
+    let (w, h, rgba) = win::capture_window(hwnd)?;
+    let (jpeg, out_w, out_h) = encode_jpeg(rgba, w, h, max_width, quality as u8)?;
+    Ok(json!({ "mime": "image/jpeg", "data": b64(&jpeg), "width": out_w, "height": out_h }))
 }
 
 #[cfg(not(windows))]
@@ -190,7 +199,7 @@ fn run_screen_info(_args: &Value) -> Result<Value, String> {
 #[cfg(windows)]
 fn run_list_windows(args: &Value) -> Result<Value, String> {
     let filter = opt_str(args, "filter", "")?.to_lowercase();
-    let windows = win::windows_with_info()
+    let windows = win::windows_with_info()?
         .into_iter()
         .filter(|(_, title, _)| !title.is_empty())
         .filter(|(_, title, _)| filter.is_empty() || title.to_lowercase().contains(&filter))
@@ -225,7 +234,11 @@ fn run_window_action(args: &Value) -> Result<Value, String> {
         "maximize" => win::show(hwnd, win::Show::Maximize)?,
         "restore" => win::show(hwnd, win::Show::Restore)?,
         "close" => win::close(hwnd)?,
-        other => return Err(format!("unknown action '{other}': expected minimize|maximize|restore|close")),
+        other => {
+            return Err(format!(
+                "unknown action '{other}': expected minimize|maximize|restore|close"
+            ))
+        }
     }
     Ok(json!({ "ok": true }))
 }
@@ -259,9 +272,61 @@ fn unavailable<T>() -> Result<T, String> {
     Err("unavailable on this platform".into())
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn b64(data: &[u8]) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.encode(data)
+}
+
+// ---------- JPEG encoding (pure, platform-independent, unit-tested) ----------
+
+/// Encoded RGBA buffer -> JPEG, downscaled so width <= max_width (aspect
+/// ratio preserved). Consumes `rgba` (RgbaImage::from_raw takes ownership)
+/// and returns (jpeg_bytes, out_width, out_height) — the dimensions of the
+/// ENCODED image, which callers must report instead of the capture size.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn encode_jpeg(
+    rgba: Vec<u8>,
+    w: usize,
+    h: usize,
+    max_width: u32,
+    quality: u8,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    if w == 0 || h == 0 {
+        return Err("image has zero size".into());
+    }
+    let expected = w
+        .checked_mul(h)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("image too large")?;
+    let mut rgba = rgba;
+    if rgba.len() < expected {
+        return Err("image buffer smaller than the frame size".into());
+    }
+    // Scrap may hand back a buffer with trailing stride padding; the encoder
+    // wants exactly w*h*4 bytes.
+    rgba.truncate(expected);
+    let img = image::RgbaImage::from_raw(w as u32, h as u32, rgba).ok_or("invalid image buffer")?;
+    let scaled = if img.width() > max_width {
+        let nw = max_width.max(1);
+        let nh = (((h as u64) * (nw as u64)) / (w as u64)).max(1) as u32;
+        image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let (out_w, out_h) = (scaled.width(), scaled.height());
+    // image 0.25's JPEG encoder only accepts 8-bit RGB (no Rgba8); drop the
+    // alpha plane after scaling so we convert the smallest buffer possible.
+    let mut rgb = Vec::with_capacity((out_w as usize) * (out_h as usize) * 3);
+    for px in scaled.pixels() {
+        rgb.extend_from_slice(&[px.0[0], px.0[1], px.0[2]]);
+    }
+    let mut out = Vec::new();
+    use image::ImageEncoder as _;
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
+        .write_image(&rgb, out_w, out_h, image::ExtendedColorType::Rgb8)
+        .map_err(|e| format!("JPEG encode failed: {e}"))?;
+    Ok((out, out_w, out_h))
 }
 
 #[cfg(test)]
@@ -278,8 +343,14 @@ mod tests {
 
     #[test]
     fn require_str_reports_missing_key() {
-        assert_eq!(require_str(&json!({}), "title").unwrap_err(), "missing or non-string argument: title");
-        assert_eq!(require_str(&json!({"title": "Notepad"}), "title").unwrap(), "Notepad");
+        assert_eq!(
+            require_str(&json!({}), "title").unwrap_err(),
+            "missing or non-string argument: title"
+        );
+        assert_eq!(
+            require_str(&json!({"title": "Notepad"}), "title").unwrap(),
+            "Notepad"
+        );
     }
 
     #[test]
@@ -299,7 +370,29 @@ mod tests {
 
     #[test]
     fn unavailable_is_reported() {
-        assert_eq!(unavailable::<Value>().unwrap_err(), "unavailable on this platform");
+        assert_eq!(
+            unavailable::<Value>().unwrap_err(),
+            "unavailable on this platform"
+        );
+    }
+
+    #[test]
+    fn encode_jpeg_reports_encoded_dimensions() {
+        // 200x100 downscaled to width 50 -> 50x25.
+        let (jpeg, w, h) = encode_jpeg(vec![128u8; 200 * 100 * 4], 200, 100, 50, 80).unwrap();
+        assert_eq!((w, h), (50, 25));
+        let decoded = image::load_from_memory(&jpeg).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (50, 25));
+
+        // No upscale when max_width exceeds the capture width.
+        let (_, w, h) = encode_jpeg(vec![0u8; 200 * 100 * 4], 200, 100, 400, 80).unwrap();
+        assert_eq!((w, h), (200, 100));
+    }
+
+    #[test]
+    fn encode_jpeg_rejects_short_buffer() {
+        let rgba = vec![0u8; 10 * 10 * 4 - 1];
+        assert!(encode_jpeg(rgba, 10, 10, 100, 80).is_err());
     }
 }
 
@@ -311,60 +404,199 @@ mod win {
 
     use serde_json::{json, Value};
     use windows::core::PWSTR;
-    use windows::Win32::Foundation::{BOOL, CloseHandle, LPARAM, RECT};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::{CloseHandle, BOOL, LPARAM, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        BitBlt, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-        DIB_RGB_COLORS, EnumDisplayMonitors, GetDIBits, GetMonitorInfoW, GetWindowDC, HBITMAP,
-        HDC, HMONITOR, MONITORENUMPROC, MONITORINFO, MONITORINFOF_PRIMARY, PrintWindow,
-        PW_RENDERFULLCONTENT, ReleaseDC, SelectObject, SRCCOPY,
-        BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+        EnumDisplayMonitors, GetDIBits, GetMonitorInfoW, GetWindowDC, ReleaseDC, SelectObject,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+        HMONITOR, MONITORENUMPROC, MONITORINFO, MONITORINFOEXW, SRCCOPY,
     };
     use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SetForegroundWindow,
-        SetWindowPos, ShowWindow, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE,
-        SWP_NOSIZE, SWP_NOZORDER, WNDENUMPROC, WM_CLOSE,
+        EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+        IsIconic, IsWindow, IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowPos,
+        ShowWindow, MONITORINFOF_PRIMARY, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE,
+        SW_MINIMIZE, SW_RESTORE, WM_CLOSE, WNDENUMPROC,
     };
-    use windows::Win32::Foundation::HWND;
 
-    const CAPTURE_RETRIES: usize = 10;
+    use scrap::dxgi::{Capturer as DxgiCapturer, Displays as DxgiDisplays};
 
+    const CAPTURE_RETRIES: usize = 30;
+    const CAPTURE_FRAME_TIMEOUT_MS: u32 = 100;
+
+    // The `windows` crate gates SetProcessDpiAwarenessContext behind the
+    // Win32_UI_HiDpi feature and PrintWindow behind Win32_Storage_Xps; link
+    // both directly so the shared Cargo.toml does not need new feature
+    // flags while seven coders work in parallel.
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetProcessDpiAwarenessContext(value: *mut std::ffi::c_void) -> i32;
+        fn PrintWindow(hwnd: HWND, hdc: HDC, nflags: u32) -> i32;
+    }
+
+    /// PrintWindow flag: include DirectComposition (hardware-accelerated)
+    /// content. Value from the Win32 headers (PW_RENDERFULLCONTENT).
+    const PRINTWINDOW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+
+    /// Set per-monitor-v2 DPI awareness, once, before any window geometry is
+    /// queried. Without it GetWindowRect/PrintWindow/SetWindowPos silently
+    /// work in virtualized (scaled) coordinates on scaled displays, so
+    /// window captures and moves land on the wrong pixels.
+    ///
+    /// The return value is deliberately ignored: the call fails benignly
+    /// (ERROR_ACCESS_DENIED) when a DPI context is already set, e.g. by the
+    /// host process or a manifest.
+    pub fn ensure_per_monitor_dpi_awareness() {
+        // Documented pseudo-handle DPI_AWARENESS_CONTEXT(-4).
+        let per_monitor_v2 = -4isize as *mut std::ffi::c_void;
+        unsafe { SetProcessDpiAwarenessContext(per_monitor_v2) };
+    }
+
+    /// One monitor as reported by GDI. `device` is the GDI device name
+    /// ("\\.\DISPLAY1"), the same string DXGI reports for its output, used
+    /// to match this monitor to a capturable DXGI display.
+    struct MonitorGeom {
+        device: String,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        primary: bool,
+    }
+
+    /// THE single enumeration source for monitor indexing: both `monitors()`
+    /// (screen_info) and `capture_display` (screenshot) resolve their monitor
+    /// index through this list, so their ordering can never diverge.
+    fn gdi_monitors() -> Result<Vec<MonitorGeom>, String> {
+        struct Ctx {
+            monitors: Vec<MonitorGeom>,
+        }
+        unsafe extern "system" fn mon_cb(
+            hmon: HMONITOR,
+            _: HDC,
+            _: *mut RECT,
+            lparam: LPARAM,
+        ) -> BOOL {
+            let ctx = &mut *(lparam.0 as *mut Ctx);
+            let mut info = MONITORINFOEXW {
+                monitorInfo: MONITORINFO {
+                    cbSize: mem::size_of::<MONITORINFOEXW>() as u32,
+                    ..Default::default()
+                },
+                szDevice: [0; 32],
+            };
+            if GetMonitorInfoW(hmon, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool()
+            {
+                let r = info.monitorInfo.rcMonitor;
+                let device = String::from_utf16_lossy(&info.szDevice);
+                let device = device.split('\0').next().unwrap_or("").to_owned();
+                ctx.monitors.push(MonitorGeom {
+                    device,
+                    x: r.left,
+                    y: r.top,
+                    w: r.right - r.left,
+                    h: r.bottom - r.top,
+                    primary: (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0,
+                });
+            }
+            true.into()
+        }
+        let mut ctx = Ctx {
+            monitors: Vec::new(),
+        };
+        unsafe {
+            // hdc = NULL (HDC::default()): enumerate every monitor on the
+            // virtual desktop. Returns BOOL; .ok() carries GetLastError.
+            EnumDisplayMonitors(
+                HDC::default(),
+                None,
+                Some(mon_cb),
+                LPARAM(&mut ctx as *mut Ctx as isize),
+            )
+        }
+        .ok()
+        .map_err(|e| format!("EnumDisplayMonitors failed: {e}"))?;
+        Ok(ctx.monitors)
+    }
+
+    /// Captures a monitor as (width, height, RGBA pixels). The monitor index
+    /// refers to the same list `monitors()` returns.
     pub fn capture_display(index: usize) -> Result<(usize, usize, Vec<u8>), String> {
-        let displays = scrap::Displays::new()
-            .map_err(|e| format!("cannot enumerate displays: {e}"))?;
+        let monitors = gdi_monitors()?;
+        if monitors.is_empty() {
+            return Err("no displays found".into());
+        }
+        let mon = monitors.get(index).ok_or_else(|| {
+            format!(
+                "monitor {index} not found ({} monitor(s), valid indexes 0..={})",
+                monitors.len(),
+                monitors.len() - 1
+            )
+        })?;
+
+        // scrap enumerates outputs per DXGI adapter with no GDI ordering
+        // guarantee, so match the selected monitor by device name instead of
+        // relying on any incidental order.
+        let mut displays =
+            DxgiDisplays::new().map_err(|e| format!("cannot enumerate displays: {e}"))?;
         let display = displays
-            .into_iter()
-            .nth(index)
-            .ok_or_else(|| format!("monitor {index} not found"))?;
+            .find(|d| String::from_utf16_lossy(d.name()).eq_ignore_ascii_case(&mon.device))
+            .ok_or_else(|| {
+                format!(
+                    "monitor {index} ('{}') was not exposed by DXGI; screen capture cannot target it",
+                    mon.device
+                )
+            })?;
         let (w, h) = (display.width() as usize, display.height() as usize);
         if w == 0 || h == 0 {
             return Err("display reported zero size".into());
         }
-        let mut capturer = scrap::Capturer::new(&display)
-            .map_err(|e| format!("cannot start screen capture: {e}"))?;
-        // The first frames may time out while the desktop image is unchanged
-        // or the duplication is warming up; retry briefly.
+        let mut capturer =
+            DxgiCapturer::new(&display).map_err(|e| format!("cannot start screen capture: {e}"))?;
+        // WouldBlock means 'no frame within the timeout', which is normal
+        // while the duplication warms up or the desktop image is unchanged.
+        // It is NOT evidence of a locked screen; give slow machines a full
+        // 3 s of retries before giving up. A hard error is reported at once.
         for _ in 0..CAPTURE_RETRIES {
-            match capturer.frame(100) {
+            match capturer.frame(CAPTURE_FRAME_TIMEOUT_MS) {
                 Ok(frame) => {
                     if frame.len() < w * h * 4 {
                         return Err("capture buffer smaller than the display size".into());
                     }
-                    return Ok((w, h, frame.to_vec()));
+                    // Convert straight out of the capturer's buffer into the
+                    // RGBA destination; no intermediate copy of the full frame.
+                    let mut rgba = vec![0u8; w * h * 4];
+                    for (dst, src) in rgba
+                        .chunks_exact_mut(4)
+                        .zip(frame[..w * h * 4].chunks_exact(4))
+                    {
+                        dst[0] = src[2];
+                        dst[1] = src[1];
+                        dst[2] = src[0];
+                        dst[3] = src[3];
+                    }
+                    return Ok((w, h, rgba));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                 Err(e) => return Err(format!("screen capture failed: {e}")),
             }
         }
-        Err("screen capture timed out (screen may be locked or idle)".into())
+        Err(format!(
+            "screen capture: no frame yet after {} x {} ms (desktop duplication would not produce a frame); \
+             the screen is most likely locked or the desktop idle - retry after unlocking",
+            CAPTURE_RETRIES, CAPTURE_FRAME_TIMEOUT_MS
+        ))
     }
 
+    /// Captures a window as (width, height, RGBA pixels).
     pub fn capture_window(hwnd: HWND) -> Result<(usize, usize, Vec<u8>), String> {
         unsafe {
-            let rect = GetWindowRect(hwnd).map_err(|e| format!("GetWindowRect failed: {e}"))?;
+            let mut rect = RECT::default();
+            GetWindowRect(hwnd, &mut rect).map_err(|e| format!("GetWindowRect failed: {e}"))?;
             let w = (rect.right - rect.left).max(0) as usize;
             let h = (rect.bottom - rect.top).max(0) as usize;
             if w == 0 || h == 0 {
@@ -374,15 +606,38 @@ mod win {
             if hdc_win.is_invalid() {
                 return Err("GetWindowDC failed".into());
             }
-            let hdc_mem = CreateCompatibleDC(Some(hdc_win));
+            let hdc_mem = CreateCompatibleDC(hdc_win);
+            if hdc_mem.is_invalid() {
+                let err = windows::core::Error::from_win32();
+                ReleaseDC(hwnd, hdc_win);
+                return Err(format!("CreateCompatibleDC failed: {err}"));
+            }
             let hbmp: HBITMAP = CreateCompatibleBitmap(hdc_win, w as i32, h as i32);
-            let old = SelectObject(hdc_mem, hbmp.into());
+            if hbmp.is_invalid() {
+                let err = windows::core::Error::from_win32();
+                let _ = DeleteDC(hdc_mem);
+                ReleaseDC(hwnd, hdc_win);
+                return Err(format!("CreateCompatibleBitmap failed: {err}"));
+            }
+            let hbmp_obj: HGDIOBJ = hbmp.into();
+            let old = SelectObject(hdc_mem, hbmp_obj);
 
             // PrintWindow handles occluded windows; PW_RENDERFULLCONTENT also
             // works for hardware-accelerated (DirectComposition) windows.
             // Fall back to a plain BitBlt of the window DC.
-            let drawn = PrintWindow(hwnd, hdc_mem, PW_RENDERFULLCONTENT).as_bool()
-                || BitBlt(hdc_mem, 0, 0, w as i32, h as i32, Some(hdc_win), 0, 0, SRCCOPY | CAPTUREBLT).as_bool();
+            let drawn = PrintWindow(hwnd, hdc_mem, PRINTWINDOW_RENDERFULLCONTENT) != 0
+                || BitBlt(
+                    hdc_mem,
+                    0,
+                    0,
+                    w as i32,
+                    h as i32,
+                    hdc_win,
+                    0,
+                    0,
+                    SRCCOPY | CAPTUREBLT,
+                )
+                .is_ok();
             let mut out = Err("failed to draw window contents".to_string());
             if drawn {
                 let mut buf = vec![0u8; w * h * 4];
@@ -403,11 +658,16 @@ mod win {
                     hbmp,
                     0,
                     h as u32,
-                    buf.as_mut_ptr().cast(),
+                    Some(buf.as_mut_ptr().cast()),
                     &mut bi,
                     DIB_RGB_COLORS,
                 );
                 if lines == h as i32 {
+                    // GetDIBits yields BGRA; convert in place so every capture
+                    // function returns the same RGBA layout.
+                    for px in buf.chunks_exact_mut(4) {
+                        px.swap(0, 2);
+                    }
                     out = Ok((w, h, buf));
                 } else {
                     out = Err("GetDIBits failed".into());
@@ -415,104 +675,74 @@ mod win {
             }
 
             SelectObject(hdc_mem, old);
-            let _ = DeleteObject(hbmp.into());
+            let _ = DeleteObject(hbmp_obj);
             let _ = DeleteDC(hdc_mem);
-            ReleaseDC(Some(hwnd), hdc_win);
+            ReleaseDC(hwnd, hdc_win);
             out
         }
     }
 
-    /// BGRA capture buffer -> resized JPEG (aspect ratio preserved).
-    pub fn encode_jpeg(w: usize, h: usize, bgra: &[u8], max_width: u32, quality: u8) -> Result<Vec<u8>, String> {
-        let mut rgba = vec![0u8; w * h * 4];
-        for (dst, src) in rgba.chunks_exact_mut(4).zip(bgra.chunks_exact(4)) {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-            dst[3] = src[3];
-        }
-        let img = image::RgbaImage::from_raw(w as u32, h as u32, rgba)
-            .ok_or("invalid image buffer")?;
-        let scaled = if img.width() > max_width {
-            let nw = max_width.max(1);
-            let nh = (((h as u64) * (nw as u64)) / (w as u64)).max(1) as u32;
-            image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle)
-        } else {
-            img
-        };
-        let mut out = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
-            .write_image(
-                scaled.as_raw(),
-                scaled.width(),
-                scaled.height(),
-                image::ExtendedColorType::Rgba8,
-            )
-            .map_err(|e| format!("JPEG encode failed: {e}"))?;
-        Ok(out)
-    }
-
     pub fn monitors() -> Result<Vec<Value>, String> {
-        struct Ctx {
-            monitors: Vec<Value>,
+        let list = gdi_monitors()?;
+        if list.is_empty() {
+            return Err("no displays found".into());
         }
-        unsafe extern "system" fn mon_cb(hmon: HMONITOR, _: HDC, _: *mut RECT, lparam: LPARAM) -> BOOL {
-            let ctx = &mut *(lparam.0 as *mut Ctx);
-            let mut info = MONITORINFO {
-                cbSize: mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(hmon, &mut info).is_ok() {
-                let r = info.rcMonitor;
-                ctx.monitors.push(json!({
-                    "index": ctx.monitors.len(),
-                    "width": r.right - r.left,
-                    "height": r.bottom - r.top,
-                    "x": r.left,
-                    "y": r.top,
-                    "primary": (info.dwFlags & MONITORINFOF_PRIMARY) != 0,
-                }));
-            }
-            true.into()
-        }
-        let mut ctx = Ctx { monitors: Vec::new() };
-        unsafe {
-            EnumDisplayMonitors(
-                None,
-                None,
-                MONITORENUMPROC(Some(mon_cb)),
-                LPARAM(&mut ctx as *mut Ctx as isize),
-            )
-        }
-        .map_err(|e| format!("EnumDisplayMonitors failed: {e}"))?;
-        Ok(ctx.monitors)
+        Ok(list
+            .into_iter()
+            .enumerate()
+            .map(|(index, m)| {
+                json!({
+                    "index": index,
+                    "width": m.w,
+                    "height": m.h,
+                    "x": m.x,
+                    "y": m.y,
+                    "primary": m.primary,
+                })
+            })
+            .collect())
     }
 
-    pub fn windows_with_info() -> Vec<(HWND, String, String)> {
-        unsafe { visible_windows() }
+    pub fn windows_with_info() -> Result<Vec<(HWND, String, String)>, String> {
+        Ok(unsafe { visible_windows() }?
             .into_iter()
             .map(|hwnd| {
                 let title = unsafe { title_of(hwnd) };
                 let process = unsafe { process_of(hwnd) };
                 (hwnd, title, process)
             })
-            .collect()
+            .collect())
     }
 
     pub fn find_window(title: &str) -> Result<HWND, String> {
-        let windows = unsafe { visible_windows() };
+        let windows = unsafe { visible_windows() }?;
         let title_lower = title.to_lowercase();
-        let mut partial = None;
+        let mut partials: Vec<(HWND, String)> = Vec::new();
         for &hwnd in &windows {
             let t = unsafe { title_of(hwnd) };
             if t == title {
+                // An exact match always wins, however many partials exist.
                 return Ok(hwnd);
             }
-            if partial.is_none() && t.to_lowercase().contains(&title_lower) {
-                partial = Some(hwnd);
+            if t.to_lowercase().contains(&title_lower) {
+                partials.push((hwnd, t));
             }
         }
-        partial.ok_or_else(|| format!("no window matching title '{title}'"))
+        match partials.len() {
+            0 => Err(format!("no window matching title '{title}'")),
+            1 => Ok(partials.remove(0).0),
+            _ => {
+                let list = partials
+                    .iter()
+                    .map(|(_, t)| format!("'{t}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(format!(
+                    "ambiguous title '{title}': {} partial matches ({list}); pass the full window title",
+                    partials.len()
+                ))
+            }
+        }
     }
 
     pub enum Show {
@@ -527,17 +757,21 @@ mod win {
             Show::Maximize => SW_MAXIMIZE,
             Show::Restore => SW_RESTORE,
         };
-        if unsafe { ShowWindow(hwnd, cmd) }.as_bool() || what == Show::Restore {
+        // ShowWindow's return value is the window's PREVIOUS visibility, not
+        // a success flag: false is normal for an already-hidden window. Only
+        // the window disappearing afterwards is an error.
+        let _ = unsafe { ShowWindow(hwnd, cmd) };
+        if unsafe { IsWindow(hwnd) }.as_bool() {
             Ok(())
         } else {
-            Err("ShowWindow failed (window may be gone)".into())
+            Err("window is gone after ShowWindow".into())
         }
     }
 
     pub fn focus_window(hwnd: HWND) -> Result<(), String> {
         unsafe {
             if IsIconic(hwnd).as_bool() {
-                ShowWindow(hwnd, SW_RESTORE);
+                let _ = ShowWindow(hwnd, SW_RESTORE);
             }
             if SetForegroundWindow(hwnd).as_bool() {
                 Ok(())
@@ -548,7 +782,7 @@ mod win {
     }
 
     pub fn close(hwnd: HWND) -> Result<(), String> {
-        unsafe { PostMessageW(Some(hwnd), WM_CLOSE, Default::default(), Default::default()) }
+        unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) }
             .map_err(|e| format!("PostMessage(WM_CLOSE) failed: {e}"))
     }
 
@@ -558,7 +792,8 @@ mod win {
         if size.is_none() {
             flags |= SWP_NOSIZE;
         }
-        unsafe { SetWindowPos(hwnd, None, x, y, w, h, flags) }
+        // SWP_NOZORDER makes the insert-after handle irrelevant; pass NULL.
+        unsafe { SetWindowPos(hwnd, HWND::default(), x, y, w, h, flags) }
             .map_err(|e| format!("SetWindowPos failed: {e}"))
     }
 
@@ -570,12 +805,12 @@ mod win {
         true.into()
     }
 
-    unsafe fn visible_windows() -> Vec<HWND> {
+    unsafe fn visible_windows() -> Result<Vec<HWND>, String> {
         let mut out: Vec<HWND> = Vec::new();
-        let cb = WNDENUMPROC(Some(enum_cb));
-        // EnumWindows can only fail in exotic cases; an empty list is a fine fallback.
-        let _ = EnumWindows(cb, LPARAM(&mut out as *mut Vec<HWND> as isize));
-        out
+        let cb: WNDENUMPROC = Some(enum_cb);
+        unsafe { EnumWindows(cb, LPARAM(&mut out as *mut Vec<HWND> as isize)) }
+            .map_err(|e| format!("EnumWindows failed: {e}"))?;
+        Ok(out)
     }
 
     unsafe fn title_of(hwnd: HWND) -> String {
@@ -601,7 +836,7 @@ mod win {
         let mut size = buf.len() as u32;
         let name = if QueryFullProcessImageNameW(
             handle,
-            0,
+            PROCESS_NAME_FORMAT(0),
             PWSTR(buf.as_mut_ptr()),
             &mut size,
         )
