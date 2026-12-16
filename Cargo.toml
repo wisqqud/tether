@@ -21,6 +21,12 @@ regex = "1"
 wait-timeout = "0.2"
 reqwest = { version = "0.12", features = ["json", "blocking"], optional = true }
 
+[patch.crates-io]
+# scrap 0.5.0's build.rs checks cfg!(windows) — the HOST, not the target —
+# so cross-compiling from Linux wrongly selects the x11 backend.
+# Patched to check CARGO_CFG_WINDOWS (the target) instead.
+scrap = { path = "/home/user/work/scrap-patched" }
+
 [target.'cfg(windows)'.dependencies]
 enigo = "0.2"
 arboard = "3"

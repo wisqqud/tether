@@ -178,7 +178,7 @@ fn tool_notify(args: &Value) -> Result<Value, String> {
         Ok(json!({ "sent": true, "method": "msg" }))
     } else {
         Err(format!(
-            "toast failed: {}, msg fallback failed: {}",
+            "msg fallback failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ))
     }
