@@ -1,0 +1,4 @@
+/target
+.env
+.tether.log
+cloudflared.log
