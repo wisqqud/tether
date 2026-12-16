@@ -144,17 +144,40 @@ fn install_shutdown_hook() {
     });
 }
 
-/// Start `cloudflared tunnel --url http://127.0.0.1:<port>` and wait for the
-/// public URL to appear on the child's stderr. Returns the URL.
+/// Keep the last N cloudflared stderr lines so a broken tunnel can be
+/// diagnosed after the fact — the pipe would otherwise swallow them.
+static TUNNEL_LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn log_tunnel_line(line: &str) {
+    let mut guard = TUNNEL_LOG.lock().expect("tunnel log lock");
+    if guard.len() >= 15 {
+        guard.remove(0);
+    }
+    guard.push(line.to_string());
+}
+
+/// Start `cloudflared tunnel --url http://127.0.0.1:<port> --protocol http2`
+/// and wait for the public URL to appear on the child's stderr, then verify
+/// the URL is actually reachable. Returns the URL.
 pub fn start_quick_tunnel(port: u16) -> Result<String> {
     // Locate cloudflared: PATH first, then common Windows install dirs.
     let exe = which_cloudflared().ok_or_else(|| {
         anyhow!("cloudflared not found. Install it: winget install Cloudflare.cloudflared")
     })?;
 
+    // --protocol http2: quick tunnels default to QUIC (UDP), which many
+    // networks (RU ISPs in particular) block. The URL box is printed before
+    // edge registration, so a QUIC-blocked tunnel looks "created" but is
+    // dead — NXDOMAIN at DNS. http2 rides TCP/443 and registers reliably.
     let mut child = std::process::Command::new(&exe)
-        .args(["tunnel", "--url", &format!("http://127.0.0.1:{}", port)])
-        .stdout(std::process::Stdio::piped())
+        .args([
+            "tunnel",
+            "--url",
+            &format!("http://127.0.0.1:{}", port),
+            "--protocol",
+            "http2",
+        ])
+        .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .with_context(|| format!("failed to spawn {}", exe.display()))?;
@@ -178,6 +201,7 @@ pub fn start_quick_tunnel(port: u16) -> Result<String> {
         use std::io::{BufRead, BufReader};
         let reader = BufReader::new(stderr);
         for line in reader.lines().map_while(Result::ok) {
+            log_tunnel_line(&line);
             if let Some(url) = extract_url(&line) {
                 let _ = tx.send(url);
             }
@@ -220,7 +244,48 @@ pub fn start_quick_tunnel(port: u16) -> Result<String> {
             None => return,
         }
     });
+
+    // Verify the tunnel is actually registered before declaring victory:
+    // cloudflared prints the URL box before the edge finishes DNS/registration,
+    // so a dead tunnel would otherwise print a URL that resolves nowhere.
+    verify_tunnel_reachable(&url);
+
     Ok(url)
+}
+
+/// Poll the public URL until it answers any HTTP status (even 401/530 —
+/// those prove DNS + edge routing work) or until the deadline. On failure
+/// print the last cloudflared stderr lines for diagnosis.
+fn verify_tunnel_reachable(url: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .ok();
+    while std::time::Instant::now() < deadline {
+        if let Some(client) = &client {
+            match client.get(format!("{url}/health")).send() {
+                // Any HTTP response means the tunnel reaches the edge.
+                Ok(resp) => {
+                    println!(
+                        "[tether] tunnel verified (edge answered HTTP {})",
+                        resp.status().as_u16()
+                    );
+                    return;
+                }
+                // Hostname not in DNS yet: registration still propagating.
+                Err(_) => std::thread::sleep(std::time::Duration::from_secs(3)),
+            }
+        } else {
+            return; // no client available: skip verification
+        }
+    }
+    eprintln!("[tether] WARNING: {url} did not answer within 45 s — the tunnel did not register.");
+    eprintln!("[tether] Last cloudflared output:");
+    let guard = TUNNEL_LOG.lock().expect("tunnel log lock");
+    for line in guard.iter() {
+        eprintln!("  | {line}");
+    }
 }
 
 fn extract_url(line: &str) -> Option<String> {
